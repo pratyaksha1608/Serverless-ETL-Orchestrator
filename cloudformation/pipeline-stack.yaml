@@ -1,0 +1,608 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Event-driven data pipeline with validation, transformation, and quality checks'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment name
+  
+  SlackWebhookUrl:
+    Type: String
+    Default: ''
+    Description: Slack webhook URL for notifications (optional)
+    NoEcho: true
+
+Resources:
+  # ==================== S3 Buckets ====================
+  
+  RawDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'data-pipeline-raw-${AWS::AccountId}-${Environment}'
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldFiles
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+  
+  CuratedDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'data-pipeline-curated-${AWS::AccountId}-${Environment}'
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+  
+  QuarantineBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'data-pipeline-quarantine-${AWS::AccountId}-${Environment}'
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldQuarantineFiles
+            Status: Enabled
+            ExpirationInDays: 30
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+  
+  AthenaResultsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'data-pipeline-athena-results-${AWS::AccountId}-${Environment}'
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldResults
+            Status: Enabled
+            ExpirationInDays: 7
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==================== IAM Roles ====================
+  
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'DataPipelineLambdaRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub '${RawDataBucket.Arn}/*'
+                  - !Sub '${CuratedDataBucket.Arn}/*'
+                  - !Sub '${QuarantineBucket.Arn}/*'
+                  - !Sub '${AthenaResultsBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt RawDataBucket.Arn
+                  - !GetAtt CuratedDataBucket.Arn
+                  - !GetAtt QuarantineBucket.Arn
+                  - !GetAtt AthenaResultsBucket.Arn
+        - PolicyName: GlueAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - glue:StartCrawler
+                  - glue:GetCrawler
+                Resource: '*'
+        - PolicyName: AthenaAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - athena:StartQueryExecution
+                  - athena:GetQueryExecution
+                  - athena:GetQueryResults
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetTable
+                  - glue:GetPartitions
+                Resource: '*'
+        - PolicyName: SNSPublish
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref NotificationTopic
+        - PolicyName: CloudWatchMetrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+  
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'DataPipelineStepFunctionsRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeLambda
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt ValidatorLambda.Arn
+                  - !GetAtt TransformerLambda.Arn
+                  - !GetAtt DQCheckerLambda.Arn
+                  - !GetAtt NotifierLambda.Arn
+  
+  EventBridgeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'DataPipelineEventBridgeRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartStepFunctions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                Resource: !Ref DataPipelineStateMachine
+  
+  GlueCrawlerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'DataPipelineGlueCrawlerRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub '${CuratedDataBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt CuratedDataBucket.Arn
+
+  # ==================== Lambda Functions ====================
+  
+  ValidatorLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'data-pipeline-validator-${Environment}'
+      Runtime: python3.11
+      Handler: validator.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      Code:
+        ZipFile: |
+          # Placeholder - deploy actual code
+          def lambda_handler(event, context):
+              return {'statusCode': 200}
+      Environment:
+        Variables:
+          QUARANTINE_BUCKET: !Ref QuarantineBucket
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+  
+  TransformerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'data-pipeline-transformer-${Environment}'
+      Runtime: python3.11
+      Handler: transformer.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 600
+      MemorySize: 1024
+      Code:
+        ZipFile: |
+          # Placeholder - deploy actual code
+          def lambda_handler(event, context):
+              return {'statusCode': 200}
+      Environment:
+        Variables:
+          CURATED_BUCKET: !Ref CuratedDataBucket
+          GLUE_CRAWLER_NAME: !Ref GlueCrawler
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+  
+  DQCheckerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'data-pipeline-dq-checker-${Environment}'
+      Runtime: python3.11
+      Handler: dq_checker.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      Code:
+        ZipFile: |
+          # Placeholder - deploy actual code
+          def lambda_handler(event, context):
+              return {'statusCode': 200}
+      Environment:
+        Variables:
+          ATHENA_DATABASE: !Ref GlueDatabase
+          ATHENA_OUTPUT_BUCKET: !Ref AthenaResultsBucket
+          MIN_ROWS: '1'
+          MAX_NULL_PCT: '10.0'
+          MAX_AGE_HOURS: '24'
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+  
+  NotifierLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'data-pipeline-notifier-${Environment}'
+      Runtime: python3.11
+      Handler: notifier.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Code:
+        ZipFile: |
+          # Placeholder - deploy actual code
+          def lambda_handler(event, context):
+              return {'statusCode': 200}
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref NotificationTopic
+          SLACK_WEBHOOK_URL: !Ref SlackWebhookUrl
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==================== Glue Resources ====================
+  
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub 'data_pipeline_db_${Environment}'
+        Description: Database for data pipeline curated tables
+  
+  GlueCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub 'data-pipeline-crawler-${Environment}'
+      Role: !GetAtt GlueCrawlerRole.Arn
+      DatabaseName: !Ref GlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub 's3://${CuratedDataBucket}/curated/'
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+      Configuration: |
+        {
+          "Version": 1.0,
+          "CrawlerOutput": {
+            "Partitions": {"AddOrUpdateBehavior": "InheritFromTable"}
+          }
+        }
+      Tags:
+        Environment: !Ref Environment
+
+  # ==================== Step Functions ====================
+  
+  DataPipelineStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub 'data-pipeline-${Environment}'
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Data Pipeline: Validate -> Transform -> Quality Check -> Notify",
+          "StartAt": "ValidateFile",
+          "States": {
+            "ValidateFile": {
+              "Type": "Task",
+              "Resource": "${ValidatorLambda.Arn}",
+              "TimeoutSeconds": 300,
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed", "States.Timeout"],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "NotifyFailure"
+                }
+              ],
+              "Next": "CheckValidationResult"
+            },
+            "CheckValidationResult": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.status",
+                  "StringEquals": "success",
+                  "Next": "TransformFile"
+                }
+              ],
+              "Default": "NotifyFailure"
+            },
+            "TransformFile": {
+              "Type": "Task",
+              "Resource": "${TransformerLambda.Arn}",
+              "TimeoutSeconds": 600,
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed", "States.Timeout"],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "NotifyFailure"
+                }
+              ],
+              "Next": "WaitForCrawler"
+            },
+            "WaitForCrawler": {
+              "Type": "Wait",
+              "Seconds": 30,
+              "Next": "RunDataQualityChecks"
+            },
+            "RunDataQualityChecks": {
+              "Type": "Task",
+              "Resource": "${DQCheckerLambda.Arn}",
+              "TimeoutSeconds": 300,
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed", "States.Timeout"],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "NotifyFailure"
+                }
+              ],
+              "Next": "CheckDQResult"
+            },
+            "CheckDQResult": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.status",
+                  "StringEquals": "success",
+                  "Next": "NotifySuccess"
+                }
+              ],
+              "Default": "NotifyFailure"
+            },
+            "NotifySuccess": {
+              "Type": "Task",
+              "Resource": "${NotifierLambda.Arn}",
+              "TimeoutSeconds": 60,
+              "Next": "SuccessEnd"
+            },
+            "NotifyFailure": {
+              "Type": "Task",
+              "Resource": "${NotifierLambda.Arn}",
+              "TimeoutSeconds": 60,
+              "Next": "FailureEnd"
+            },
+            "SuccessEnd": {
+              "Type": "Succeed"
+            },
+            "FailureEnd": {
+              "Type": "Fail",
+              "Error": "PipelineExecutionFailed",
+              "Cause": "Pipeline execution failed"
+            }
+          }
+        }
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==================== EventBridge Rule ====================
+  
+  S3UploadEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'data-pipeline-s3-upload-${Environment}'
+      Description: Trigger pipeline on S3 upload to raw bucket
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - !Ref RawDataBucket
+          object:
+            key:
+              - prefix: raw/
+      State: ENABLED
+      Targets:
+        - Arn: !Ref DataPipelineStateMachine
+          RoleArn: !GetAtt EventBridgeRole.Arn
+          Id: DataPipelineTarget
+          InputTransformer:
+            InputPathsMap:
+              bucket: $.detail.bucket.name
+              key: $.detail.object.key
+            InputTemplate: |
+              {
+                "bucket": "<bucket>",
+                "key": "<key>"
+              }
+
+  # ==================== SNS Topic ====================
+  
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'data-pipeline-notifications-${Environment}'
+      DisplayName: Data Pipeline Notifications
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+  
+  NotificationTopicSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      TopicArn: !Ref NotificationTopic
+      Endpoint: data-team@example.com  # Change this to your email
+
+  # ==================== CloudWatch Log Groups ====================
+  
+  ValidatorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/data-pipeline-validator-${Environment}'
+      RetentionInDays: 7
+  
+  TransformerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/data-pipeline-transformer-${Environment}'
+      RetentionInDays: 7
+  
+  DQCheckerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/data-pipeline-dq-checker-${Environment}'
+      RetentionInDays: 7
+  
+  NotifierLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/data-pipeline-notifier-${Environment}'
+      RetentionInDays: 7
+  
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/stepfunctions/data-pipeline-${Environment}'
+      RetentionInDays: 7
+
+Outputs:
+  RawBucketName:
+    Description: Raw data S3 bucket name
+    Value: !Ref RawDataBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-RawBucket'
+  
+  CuratedBucketName:
+    Description: Curated data S3 bucket name
+    Value: !Ref CuratedDataBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-CuratedBucket'
+  
+  QuarantineBucketName:
+    Description: Quarantine S3 bucket name
+    Value: !Ref QuarantineBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-QuarantineBucket'
+  
+  StateMachineArn:
+    Description: Step Functions state machine ARN
+    Value: !Ref DataPipelineStateMachine
+    Export:
+      Name: !Sub '${AWS::StackName}-StateMachineArn'
+  
+  GlueDatabaseName:
+    Description: Glue database name
+    Value: !Ref GlueDatabase
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueDatabase'
+  
+  SNSTopicArn:
+    Description: SNS topic ARN for notifications
+    Value: !Ref NotificationTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-SNSTopic'

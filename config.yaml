@@ -1,0 +1,83 @@
+# Data Pipeline Configuration
+
+# General Settings
+pipeline:
+  name: data-pipeline
+  version: 1.0
+  environment: dev
+
+# S3 Bucket Configuration
+buckets:
+  raw: data-pipeline-raw-${AWS_ACCOUNT_ID}
+  curated: data-pipeline-curated-${AWS_ACCOUNT_ID}
+  quarantine: data-pipeline-quarantine-${AWS_ACCOUNT_ID}
+  athena_results: data-pipeline-athena-results-${AWS_ACCOUNT_ID}
+
+# Athena Configuration
+athena:
+  database: data_pipeline_db
+  workgroup: primary
+  output_location: s3://data-pipeline-athena-results-${AWS_ACCOUNT_ID}/
+
+# Glue Configuration
+glue:
+  crawler_name: data-pipeline-crawler
+  database: data_pipeline_db
+
+# Data Quality Thresholds
+data_quality:
+  default_rules:
+    min_rows: 1
+    max_null_pct: 10.0
+    max_age_hours: 24
+  
+  # Schema-specific overrides
+  schema_rules:
+    customers:
+      min_rows: 10
+      max_null_pct: 5.0
+      max_age_hours: 24
+    orders:
+      min_rows: 1
+      max_null_pct: 0.0
+      max_age_hours: 48
+
+# Lambda Configuration
+lambda:
+  timeout: 300  # 5 minutes
+  memory: 512   # MB
+  runtime: python3.11
+  
+  retry_config:
+    max_attempts: 2
+    backoff_rate: 2.0
+
+# Step Functions Configuration
+step_functions:
+  timeout: 3600  # 1 hour
+  
+# Notification Configuration
+notifications:
+  sns:
+    enabled: true
+    topic_name: data-pipeline-notifications
+  
+  slack:
+    enabled: false
+    webhook_url: ""  # Set via environment variable
+  
+  email:
+    addresses:
+      - data-team@example.com
+
+# CloudWatch Configuration
+monitoring:
+  log_retention_days: 7
+  
+  metrics:
+    namespace: DataPipeline
+    
+  alarms:
+    validation_failure_threshold: 5
+    transformation_failure_threshold: 3
+    dq_failure_threshold: 3

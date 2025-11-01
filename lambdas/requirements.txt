@@ -1,0 +1,8 @@
+# AWS SDK
+boto3>=1.28.0
+
+# Data processing
+pyarrow>=14.0.0
+
+# HTTP requests (for Slack)
+requests>=2.31.0

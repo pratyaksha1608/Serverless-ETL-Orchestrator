@@ -1,0 +1,4 @@
+customer_id,name,created_at
+1,John Doe,2024-11-01T10:00:00Z
+2,Jane Smith,2024-11-01T10:15:00Z
+3,,2024-11-01T10:30:00Z

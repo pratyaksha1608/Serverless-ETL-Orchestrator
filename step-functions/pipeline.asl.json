@@ -1,0 +1,169 @@
+{
+  "Comment": "Data Pipeline: Validate -> Transform -> Quality Check -> Notify",
+  "StartAt": "ValidateFile",
+  "States": {
+    "ValidateFile": {
+      "Type": "Task",
+      "Resource": "${ValidatorLambdaArn}",
+      "TimeoutSeconds": 300,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ],
+      "Next": "CheckValidationResult"
+    },
+    
+    "CheckValidationResult": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.status",
+          "StringEquals": "success",
+          "Next": "TransformFile"
+        }
+      ],
+      "Default": "NotifyFailure"
+    },
+    
+    "TransformFile": {
+      "Type": "Task",
+      "Resource": "${TransformerLambdaArn}",
+      "TimeoutSeconds": 600,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ],
+      "Next": "WaitForCrawler"
+    },
+    
+    "WaitForCrawler": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Comment": "Wait for Glue Crawler to complete",
+      "Next": "RunDataQualityChecks"
+    },
+    
+    "RunDataQualityChecks": {
+      "Type": "Task",
+      "Resource": "${DQCheckerLambdaArn}",
+      "TimeoutSeconds": 300,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ],
+      "Next": "CheckDQResult"
+    },
+    
+    "CheckDQResult": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.status",
+          "StringEquals": "success",
+          "Next": "NotifySuccess"
+        }
+      ],
+      "Default": "QuarantineAndNotify"
+    },
+    
+    "QuarantineAndNotify": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "NotifyDQFailure",
+          "States": {
+            "NotifyDQFailure": {
+              "Type": "Task",
+              "Resource": "${NotifierLambdaArn}",
+              "End": true
+            }
+          }
+        }
+      ],
+      "Next": "DQFailureEnd"
+    },
+    
+    "DQFailureEnd": {
+      "Type": "Fail",
+      "Error": "DataQualityChecksFailed",
+      "Cause": "One or more data quality checks failed"
+    },
+    
+    "NotifySuccess": {
+      "Type": "Task",
+      "Resource": "${NotifierLambdaArn}",
+      "TimeoutSeconds": 60,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Next": "SuccessEnd"
+    },
+    
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "${NotifierLambdaArn}",
+      "TimeoutSeconds": 60,
+      "Next": "FailureEnd"
+    },
+    
+    "SuccessEnd": {
+      "Type": "Succeed"
+    },
+    
+    "FailureEnd": {
+      "Type": "Fail",
+      "Error": "PipelineExecutionFailed",
+      "Cause": "Pipeline execution failed at one of the stages"
+    }
+  }
+}

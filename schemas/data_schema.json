@@ -1,0 +1,61 @@
+{
+  "customers": {
+    "description": "Customer master data",
+    "columns": ["customer_id", "name", "email", "created_at"],
+    "required": ["customer_id", "email"],
+    "types": {
+      "customer_id": "int",
+      "name": "str",
+      "email": "str",
+      "created_at": "str"
+    },
+    "dq_checks": {
+      "row_count": {
+        "min_rows": 1
+      },
+      "null_checks": {
+        "email": {
+          "max_null_pct": 5.0
+        }
+      },
+      "freshness": {
+        "date_column": "created_at",
+        "max_age_hours": 24
+      }
+    }
+  },
+  "orders": {
+    "description": "Order transactions",
+    "columns": ["order_id", "customer_id", "amount", "order_date"],
+    "required": ["order_id", "customer_id", "amount"],
+    "types": {
+      "order_id": "int",
+      "customer_id": "int",
+      "amount": "float",
+      "order_date": "str"
+    },
+    "dq_checks": {
+      "row_count": {
+        "min_rows": 1
+      },
+      "null_checks": {
+        "amount": {
+          "max_null_pct": 0.0
+        },
+        "customer_id": {
+          "max_null_pct": 0.0
+        }
+      },
+      "freshness": {
+        "date_column": "order_date",
+        "max_age_hours": 48
+      },
+      "range_checks": {
+        "amount": {
+          "min_value": 0,
+          "max_value": 1000000
+        }
+      }
+    }
+  }
+}

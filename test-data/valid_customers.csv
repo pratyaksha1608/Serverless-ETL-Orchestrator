@@ -1,0 +1,6 @@
+customer_id,name,email,created_at
+1,John Doe,john.doe@example.com,2024-11-01T10:00:00Z
+2,Jane Smith,jane.smith@example.com,2024-11-01T10:15:00Z
+3,Bob Johnson,bob.johnson@example.com,2024-11-01T10:30:00Z
+4,Alice Williams,alice.williams@example.com,2024-11-01T10:45:00Z
+5,Charlie Brown,charlie.brown@example.com,2024-11-01T11:00:00Z
